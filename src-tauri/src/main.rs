@@ -100,6 +100,26 @@ pub struct AppState {
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
+fn state_file_path() -> PathBuf {
+    let mut path = dirs::config_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")));
+    path.push("stream-dl");
+    std::fs::create_dir_all(&path).ok();
+    path.push("state.json");
+    path
+}
+
+fn save_state(state: &AppState) {
+    let dls = state.downloads.lock().unwrap().clone();
+    let out = state.output_dir.lock().unwrap().clone();
+    let p_state = serde_json::json!({
+        "downloads": dls,
+        "output_dir": out,
+    });
+    if let Ok(json) = serde_json::to_string_pretty(&p_state) {
+        let _ = std::fs::write(state_file_path(), json);
+    }
+}
+
 fn ytdlp_bin() -> &'static str {
     if cfg!(target_os = "windows") {
         "yt-dlp.exe"
@@ -448,6 +468,7 @@ fn add_download(
     };
 
     state.downloads.lock().unwrap().push(dl.clone());
+    save_state(&state);
     Ok(dl)
 }
 
@@ -459,6 +480,7 @@ fn get_downloads(state: State<AppState>) -> Vec<Download> {
 #[tauri::command]
 fn remove_download(id: String, state: State<AppState>) -> Result<(), String> {
     state.downloads.lock().unwrap().retain(|d| d.id != id);
+    save_state(&state);
     Ok(())
 }
 
@@ -467,6 +489,7 @@ fn clear_completed(state: State<AppState>) -> Result<(), String> {
     state.downloads.lock().unwrap().retain(|d| {
         d.status != DownloadStatus::Completed && d.status != DownloadStatus::Failed
     });
+    save_state(&state);
     Ok(())
 }
 
@@ -510,6 +533,7 @@ fn import_from_file(file_path: String, state: State<AppState>) -> Result<Vec<Dow
         }
     }
 
+    save_state(&state);
     Ok(added)
 }
 
@@ -518,6 +542,7 @@ fn set_output_dir(path: String, state: State<AppState>) -> Result<(), String> {
     let p = PathBuf::from(&path);
     std::fs::create_dir_all(&p).map_err(|e| format!("Cannot create directory: {}", e))?;
     *state.output_dir.lock().unwrap() = p;
+    save_state(&state);
     Ok(())
 }
 
@@ -605,6 +630,8 @@ async fn start_download(
         d.log.clear();
     });
 
+    save_state(&state);
+
     emit_progress(
         &app,
         ProgressEvent {
@@ -638,6 +665,8 @@ async fn cancel_download(id: String, state: State<'_, AppState>) -> Result<(), S
     update_download_state(&state.downloads, &id, |d| {
         d.status = DownloadStatus::Cancelled;
     });
+
+    save_state(&state);
 
     Ok(())
 }
@@ -832,6 +861,8 @@ async fn run_download(
                 d.log.push("✓ Download completed".into());
             });
 
+            save_state(&app.state::<AppState>());
+
             emit_progress(
                 &app,
                 ProgressEvent {
@@ -893,6 +924,7 @@ fn finish_with_error(
         d.error = Some(msg.to_string());
         d.log.push(format!("✗ Error: {}", msg));
     });
+    save_state(&app.state::<AppState>());
     emit_progress(
         app,
         ProgressEvent {
@@ -934,11 +966,33 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("."))
         .join("StreamDL");
 
-    std::fs::create_dir_all(&default_out).ok();
+    let state_path = state_file_path();
+    let mut initial_downloads: Vec<Download> = Vec::new();
+    let mut initial_output_dir = default_out;
+
+    if let Ok(content) = std::fs::read_to_string(&state_path) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+            if let Some(dls) = val.get("downloads").and_then(|v| serde_json::from_value::<Vec<Download>>(v.clone()).ok()) {
+                // Reset any active downloads to failed
+                initial_downloads = dls.into_iter().map(|mut d| {
+                    if d.status == DownloadStatus::Downloading || d.status == DownloadStatus::Processing {
+                        d.status = DownloadStatus::Failed;
+                        d.error = Some("Interrupted before completion".to_string());
+                    }
+                    d
+                }).collect();
+            }
+            if let Some(dir) = val.get("output_dir").and_then(|v| v.as_str()) {
+                initial_output_dir = PathBuf::from(dir);
+            }
+        }
+    }
+
+    std::fs::create_dir_all(&initial_output_dir).ok();
 
     let state = AppState {
-        downloads: Arc::new(Mutex::new(Vec::new())),
-        output_dir: Arc::new(Mutex::new(default_out)),
+        downloads: Arc::new(Mutex::new(initial_downloads)),
+        output_dir: Arc::new(Mutex::new(initial_output_dir)),
         pids: Arc::new(Mutex::new(HashMap::new())),
     };
 

@@ -19,7 +19,8 @@ export default function AddDownloadModal({ onClose, onAdd }) {
   const [formats, setFormats] = useState(null);       // null = not fetched yet
   const [fetchingFormats, setFetchingFormats] = useState(false);
   const [formatError, setFormatError] = useState("");
-  const [selectedFormat, setSelectedFormat] = useState(null); // null = Auto
+  const [selectedVideo, setSelectedVideo] = useState(null); // video-only or combined
+  const [selectedAudio, setSelectedAudio] = useState(null); // audio-only
   const [showFormats, setShowFormats] = useState(false);
 
   // Curl tab state
@@ -44,7 +45,8 @@ export default function AddDownloadModal({ onClose, onAdd }) {
   // Reset formats when URL changes
   useEffect(() => {
     setFormats(null);
-    setSelectedFormat(null);
+    setSelectedVideo(null);
+    setSelectedAudio(null);
     setFormatError("");
     setShowFormats(false);
   }, [url]);
@@ -92,6 +94,38 @@ export default function AddDownloadModal({ onClose, onAdd }) {
     return () => window.removeEventListener("keydown", handler);
   }, [onClose]);
 
+  const handleFormatClick = (fmt) => {
+    if (!fmt) {
+      setSelectedVideo(null);
+      setSelectedAudio(null);
+      return;
+    }
+
+    // yt-dlp sometimes returns acodec "none" even on audio-only streams.
+    // The most reliable indicator is the resolution field which the Rust backend
+    // sets to "audio only" whenever vcodec is "none".
+    const isAudioOnly = fmt.resolution === "audio only" || fmt.vcodec === "none";
+
+    console.log("[FormatClick]", fmt.formatId, { resolution: fmt.resolution, vcodec: fmt.vcodec, acodec: fmt.acodec, isAudioOnly });
+
+    if (isAudioOnly) {
+      // Toggle audio selection independently — video stays untouched
+      setSelectedAudio(prev =>
+        prev?.formatId === fmt.formatId ? null : fmt
+      );
+    } else {
+      // Video-only or combined — toggle video selection independently
+      setSelectedVideo(prev =>
+        prev?.formatId === fmt.formatId ? null : fmt
+      );
+      // If the format already has audio baked in, drop any separate audio pick
+      const isVideoOnly = (fmt.acodec || "none") === "none";
+      if (!isVideoOnly) {
+        setSelectedAudio(null);
+      }
+    }
+  };
+
   // Fetch available formats from yt-dlp
   const handleFetchFormats = async () => {
     const targetUrl = tab === "url" ? url.trim() : parsedCurl?.url;
@@ -136,10 +170,19 @@ export default function AddDownloadModal({ onClose, onAdd }) {
       if (effectiveHls === null && info) effectiveHls = info.isHls;
     }
 
+    let finalFormatId = null;
+    if (selectedVideo && selectedAudio) {
+      finalFormatId = `${selectedVideo.formatId}+${selectedAudio.formatId}`;
+    } else if (selectedVideo) {
+      finalFormatId = selectedVideo.formatId;
+    } else if (selectedAudio) {
+      finalFormatId = selectedAudio.formatId;
+    }
+
     setAdding(true);
     const success = await onAdd(
       finalUrl, headers, customName.trim() || null, effectiveHls,
-      selectedFormat?.formatId ?? null
+      finalFormatId
     );
     setAdding(false);
     if (success) onClose();
@@ -261,16 +304,23 @@ export default function AddDownloadModal({ onClose, onAdd }) {
               <div className="flex items-center gap-2">
                 <Layers size={13} className="text-brand-400" />
                 <span className="text-xs font-medium text-slate-300">Format</span>
-                {selectedFormat && (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-brand-700/60 text-brand-300 font-medium">
-                    {selectedFormat.formatId} · {selectedFormat.resolution} · {selectedFormat.ext.toUpperCase()}
-                  </span>
-                )}
-                {!selectedFormat && (
-                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-surface-600 text-slate-400">
-                    Auto (best)
-                  </span>
-                )}
+                <div className="flex items-center gap-1">
+                  {selectedVideo && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-brand-700/60 text-brand-300 font-medium">
+                      {selectedVideo.formatId} · {selectedVideo.resolution} · {selectedVideo.ext.toUpperCase()}
+                    </span>
+                  )}
+                  {selectedAudio && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-900/60 text-emerald-300 font-medium">
+                      + {selectedAudio.formatId} (Audio)
+                    </span>
+                  )}
+                  {!selectedVideo && !selectedAudio && (
+                    <span className="text-[10px] px-2 py-0.5 rounded-full bg-surface-600 text-slate-400">
+                      Auto (best)
+                    </span>
+                  )}
+                </div>
               </div>
               <div className="flex items-center gap-2">
                 <button
@@ -311,8 +361,8 @@ export default function AddDownloadModal({ onClose, onAdd }) {
                   <>
                     {/* Auto option */}
                     <FormatRow
-                      selected={selectedFormat === null}
-                      onClick={() => setSelectedFormat(null)}
+                      selected={selectedVideo === null && selectedAudio === null}
+                      onClick={() => handleFormatClick(null)}
                       label="Auto"
                       sublabel="Let yt-dlp pick the best available quality"
                       badge="AUTO"
@@ -343,11 +393,16 @@ export default function AddDownloadModal({ onClose, onAdd }) {
                         ? "bg-orange-900/60 text-orange-300"
                         : "bg-blue-900/60 text-blue-300";
 
+                      const isPrimarySelected = selectedVideo?.formatId === fmt.formatId;
+                      const isSecondarySelected = selectedAudio?.formatId === fmt.formatId;
+                      const isSelected = isPrimarySelected || isSecondarySelected;
+
                       return (
                         <FormatRow
                           key={fmt.formatId}
-                          selected={selectedFormat?.formatId === fmt.formatId}
-                          onClick={() => setSelectedFormat(fmt)}
+                          selected={isSelected}
+                          isSecondary={isSecondarySelected}
+                          onClick={() => handleFormatClick(fmt)}
                           label={label}
                           sublabel={sublabel}
                           badge={fmt.ext.toUpperCase()}
@@ -442,15 +497,15 @@ export default function AddDownloadModal({ onClose, onAdd }) {
   );
 }
 
-function FormatRow({ selected, onClick, label, sublabel, badge, badgeColor, icon, formatId }) {
+function FormatRow({ selected, isSecondary, onClick, label, sublabel, badge, badgeColor, icon, formatId }) {
   return (
     <button
       onClick={onClick}
       className={`w-full flex items-center gap-3 px-3 py-2 text-left transition-colors ${
-        selected ? "bg-brand-900/40 border-l-2 border-brand-500" : "hover:bg-surface-600/50 border-l-2 border-transparent"
+        selected ? (isSecondary ? "bg-emerald-900/20 border-l-2 border-emerald-500" : "bg-brand-900/40 border-l-2 border-brand-500") : "hover:bg-surface-600/50 border-l-2 border-transparent"
       }`}
     >
-      <span className={`flex-shrink-0 ${selected ? "text-brand-400" : "text-slate-500"}`}>{icon}</span>
+      <span className={`flex-shrink-0 ${selected ? (isSecondary ? "text-emerald-400" : "text-brand-400") : "text-slate-500"}`}>{icon}</span>
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2">
           <span className={`text-xs font-medium truncate ${selected ? "text-slate-100" : "text-slate-300"}`}>{label}</span>
@@ -461,7 +516,7 @@ function FormatRow({ selected, onClick, label, sublabel, badge, badgeColor, icon
         {sublabel && <p className="text-[10px] text-slate-500 mt-0.5">{sublabel}</p>}
       </div>
       <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded flex-shrink-0 ${badgeColor}`}>{badge}</span>
-      {selected && <CheckCircle size={12} className="text-brand-400 flex-shrink-0" />}
+      {selected && <CheckCircle size={12} className={`${isSecondary ? "text-emerald-400" : "text-brand-400"} flex-shrink-0`} />}
     </button>
   );
 }
